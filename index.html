@@ -88,22 +88,34 @@ async function prepareVoice(){
  console.info('Prepared voice source:',asset.filename,'duration:',buffer.duration,'blobs:',blobs.length,'extraMP3s:',Object.keys(state.extraVoiceBuffers[voiceType]).length,'alphabetMP3s:',Object.keys(state.alphabetVoiceBuffers[voiceType]).length);
  await state.audioContext.resume();
 }
+// 증폭 시 소리 깨짐(클리핑)을 방지하는 Web Audio 리미터 출력 노드를 반환합니다.
+function getAudioOutputNode(){
+ if(!state.audioContext)return null;
+ if(!state.audioLimiter){
+  const comp=state.audioContext.createDynamicsCompressor();
+  comp.threshold.value=-3;comp.knee.value=6;comp.ratio.value=12;comp.attack.value=.003;comp.release.value=.12;
+  comp.connect(state.audioContext.destination);
+  state.audioLimiter=comp;
+ }
+ return state.audioLimiter;
+}
 // 원본 WAV 순서(100~1)와 추가 MP3(90~10)를 숫자에 맞춰 정확히 재생합니다.
 function playNumberVoice({voiceType,label}){
  const buffer=state.voiceBuffers[voiceType],ranges=state.voiceSegmentsByType[voiceType],extraBuf=state.extraVoiceBuffers[voiceType]?.[label];
  if(voiceType==='mute'||label<1||label>100||!state.audioContext)return false;
  try{
   if(state.voiceSource){try{state.voiceSource.stop()}catch{}}
-  const source=state.audioContext.createBufferSource(),gain=state.audioContext.createGain();
-  gain.gain.value=1.0;
+  const source=state.audioContext.createBufferSource(),gain=state.audioContext.createGain(),outNode=getAudioOutputNode()||state.audioContext.destination;
   if(extraBuf){
-   // 90, 80, ..., 10은 내장된 SunHi/InJoon MP3 버퍼를 재생합니다.
-   source.buffer=extraBuf;source.connect(gain);gain.connect(state.audioContext.destination);source.start(0);
-   console.info('Playing extra MP3:',voiceType,label);
+   // 90, 80, ..., 10은 내장된 SunHi/InJoon MP3 버퍼를 원본 WAV 음량에 맞춰 보정 재생합니다.
+   gain.gain.value=voiceType==='female'?1.7:1.35;
+   source.buffer=extraBuf;source.connect(gain);gain.connect(outNode);source.start(0);
+   console.info('Playing extra MP3:',voiceType,label,'gain:',gain.gain.value);
   }else{
    const seg=ranges?.[100-label];
    if(!buffer||!seg)return false;
-   source.buffer=buffer;source.connect(gain);gain.connect(state.audioContext.destination);source.start(0,seg.from,Math.max(.08,seg.to-seg.from));
+   gain.gain.value=1.0;
+   source.buffer=buffer;source.connect(gain);gain.connect(outNode);source.start(0,seg.from,Math.max(.08,seg.to-seg.from));
    console.info('Playing voice segment:',voiceAssetMap[voiceType].filename,'label:',label,'from:',seg.from.toFixed(2),'to:',seg.to.toFixed(2));
   }
   state.voiceSource=source;return true;
@@ -113,16 +125,17 @@ function numberTextKo(n){return n===100?'백':nativeNumberText(n)}
 function nativeNumberText(n){const ones=['','하나','둘','셋','넷','다섯','여섯','일곱','여덟','아홉'],tens=['','열','스물','서른','마흔','쉰','예순','일흔','여든','아흔'];if(n===0)return '영';if(n<10)return ones[n];const ten=Math.floor(n/10),one=n%10;return (tens[ten]||numberTextKo(n))+(one?ones[one]:'')}
 function speakWithTTS(n,forcePreview=false){if(!('speechSynthesis'in window))return;const token=++state.speechToken;try{if(speechSynthesis.speaking||speechSynthesis.pending)speechSynthesis.cancel();const spoken=n<=99?nativeNumberText(n):numberTextKo(n),utterance=new SpeechSynthesisUtterance(spoken);utterance.lang='ko-KR';utterance.rate=.9;utterance.volume=1;utterance.pitch=state.voice==='female'?1.12:.9;const voices=speechSynthesis.getVoices(),isFemale=state.voice==='female',gender=isFemale?/female|woman|여성|kore/i:/male|man|남성|fenrir/i;const selectedVoice=voices.find(v=>/ko/i.test(v.lang)&&gender.test(v.name));utterance.voice=selectedVoice||voices.find(v=>/ko/i.test(v.lang))||null;if(!selectedVoice&&state.voice==='male')utterance.pitch=.62;setTimeout(()=>{if((state.running||forcePreview)&&token===state.speechToken)speechSynthesis.speak(utterance)},70)}catch(e){console.warn('Browser TTS unavailable:',e)}}
 function speakNumber(n){if(state.voice==='mute')return;if(n>=1&&n<=100&&state.voiceBuffers[state.voice]&&state.audioContext){const play=()=>{if(!state.running)return;if(!playNumberVoice({voiceType:state.voice,label:n}))speakWithTTS(n)};if(state.audioContext.state==='running')play();else state.audioContext.resume().then(play).catch(e=>{console.warn('AudioContext resume failed:',e);speakWithTTS(n)});return}speakWithTTS(n)}
-// 알파벳(A~Z) 등장 시 선택된 남·여 내장 MP3(SunHi/InJoon)를 재생합니다.
+// 알파벳(A~Z) 등장 시 선택된 남·여 내장 MP3(SunHi/InJoon)를 또렷하고 크게 증폭 재생합니다.
 function playLetterVoice({voiceType,letter}){
  const ch=String(letter||'').toUpperCase(),alphaBuf=state.alphabetVoiceBuffers[voiceType]?.[ch];
  if(voiceType==='mute'||!alphaBuf||!state.audioContext)return false;
  try{
   if(state.voiceSource){try{state.voiceSource.stop()}catch{}}
-  const source=state.audioContext.createBufferSource(),gain=state.audioContext.createGain();
-  gain.gain.value=1.0;
-  source.buffer=alphaBuf;source.connect(gain);gain.connect(state.audioContext.destination);source.start(0);
-  console.info('Playing alphabet MP3:',voiceType,ch);
+  const source=state.audioContext.createBufferSource(),gain=state.audioContext.createGain(),outNode=getAudioOutputNode()||state.audioContext.destination;
+  // 알파벳 MP3는 원본 숫자 WAV보다 녹음 레벨이 낮아, 깨짐 방지 리미터와 함께 크게 보정합니다.
+  gain.gain.value=voiceType==='female'?2.2:1.9;
+  source.buffer=alphaBuf;source.connect(gain);gain.connect(outNode);source.start(0);
+  console.info('Playing alphabet MP3:',voiceType,ch,'gain:',gain.gain.value);
   state.voiceSource=source;return true;
  }catch(e){console.warn('Embedded alphabet clip playback failed:',e);return false}
 }
